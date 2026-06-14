@@ -1,106 +1,165 @@
-import { Router } from "express";
-import { supabaseAdmin } from "../lib/supabase";
-import { requireAuth, type AuthenticatedRequest } from "../middlewares/requireAuth";
+import { Router, type IRouter } from "express";
+import multer from "multer";
+import path from "path";
+import fs from "fs";
+import { randomUUID } from "crypto";
+import { db, usersTable, accessCodesTable, userFollowsTable } from "@workspace/db";
+import { eq, and, or, gt, count } from "drizzle-orm";
+import { requireAuth } from "../middlewares/auth";
+import { RegisterBody, LoginBody, VerifyAccessCodeBody } from "@workspace/api-zod";
+import { z } from "zod";
+import { supabaseAdmin, supabaseAnon } from "../lib/supabase";
 
-const router = Router();
+const router: IRouter = Router();
 
-router.post("/auth/register", async (req, res) => {
-  const { email, password, name } = req.body as {
-    email?: string;
-    password?: string;
-    name?: string;
+const UPLOADS_DIR = path.resolve(process.cwd(), "../../uploads");
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const avatarStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  filename: (_req, _file, cb) => cb(null, `avatar_${randomUUID()}.jpg`),
+});
+const avatarUpload = multer({
+  storage: avatarStorage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith("image/")) cb(null, true);
+    else cb(new Error("Only image files allowed"));
+  },
+});
+
+async function getUserWithCounts(userId: number) {
+  const [dbUser] = await db.select().from(usersTable).where(eq(usersTable.id, userId));
+  if (!dbUser) return null;
+  const [[{ followerCount }], [{ followingCount }]] = await Promise.all([
+    db.select({ followerCount: count() }).from(userFollowsTable).where(eq(userFollowsTable.followingId, userId)),
+    db.select({ followingCount: count() }).from(userFollowsTable).where(eq(userFollowsTable.followerId, userId)),
+  ]);
+  return {
+    id: dbUser.id,
+    username: dbUser.username,
+    role: dbUser.role,
+    verified: dbUser.verified,
+    photoUrl: dbUser.photoUrl ?? null,
+    bio: dbUser.bio ?? null,
+    createdAt: dbUser.createdAt.toISOString(),
+    followerCount: Number(followerCount),
+    followingCount: Number(followingCount),
   };
+}
 
-  if (!email || !password) {
-    res.status(400).json({ error: "email and password are required" });
-    return;
-  }
+router.post("/auth/register", async (req, res): Promise<void> => {
+  const parsed = RegisterBody.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  const { username, password } = parsed.data;
 
-  const { data, error } = await supabaseAdmin.auth.admin.createUser({
+  const [existing] = await db.select().from(usersTable).where(eq(usersTable.username, username));
+  if (existing) { res.status(400).json({ error: "Username already taken" }); return; }
+
+  const email = `${username.toLowerCase()}@twixtor.app`;
+
+  const { data: supaData, error: supaError } = await supabaseAdmin.auth.admin.createUser({
     email,
     password,
     email_confirm: true,
-    user_metadata: { name: name ?? "" },
   });
+  if (supaError || !supaData.user) {
+    res.status(400).json({ error: supaError?.message ?? "Registration failed" });
+    return;
+  }
 
-  if (error) {
-    req.log.warn({ err: error }, "register failed");
-    res.status(400).json({ error: error.message });
+  const [user] = await db.insert(usersTable).values({
+    supabaseId: supaData.user.id,
+    username,
+    passwordHash: "",
+    role: "user",
+    verified: false,
+  }).returning();
+
+  const { data: signInData, error: signInError } = await supabaseAnon.auth.signInWithPassword({ email, password });
+  if (signInError || !signInData.session) {
+    res.status(500).json({ error: "Account created but could not create session" });
     return;
   }
 
   res.status(201).json({
-    id: data.user.id,
-    email: data.user.email,
-    name: data.user.user_metadata?.["name"] ?? "",
+    user: { id: user.id, username: user.username, role: user.role, verified: user.verified, photoUrl: null, bio: null, createdAt: user.createdAt.toISOString(), followerCount: 0, followingCount: 0 },
+    token: signInData.session.access_token,
   });
 });
 
-router.get("/auth/me", requireAuth, async (req: AuthenticatedRequest, res) => {
-  const { data, error } = await supabaseAdmin.auth.admin.getUserById(
-    req.userId!
-  );
+router.post("/auth/login", async (req, res): Promise<void> => {
+  const parsed = LoginBody.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  const { username, password } = parsed.data;
 
-  if (error || !data.user) {
-    res.status(404).json({ error: "User not found" });
+  const email = `${username.toLowerCase()}@twixtor.app`;
+
+  const { data: signInData, error: signInError } = await supabaseAnon.auth.signInWithPassword({ email, password });
+  if (signInError || !signInData.session) {
+    res.status(401).json({ error: "Invalid credentials" });
     return;
   }
 
-  const u = data.user;
-  res.json({
-    id: u.id,
-    email: u.email,
-    name: u.user_metadata?.["name"] ?? "",
-    createdAt: u.created_at,
-  });
+  const [user] = await db.select().from(usersTable).where(eq(usersTable.supabaseId, signInData.user.id));
+  if (!user) {
+    res.status(401).json({ error: "User not found" });
+    return;
+  }
+
+  const userWithCounts = await getUserWithCounts(user.id);
+  res.json({ user: userWithCounts, token: signInData.session.access_token });
 });
 
-router.patch("/auth/me", requireAuth, async (req: AuthenticatedRequest, res) => {
-  const { name, password } = req.body as { name?: string; password?: string };
-
-  const updates: Record<string, unknown> = {};
-  if (name !== undefined) updates.user_metadata = { name };
-  if (password !== undefined) updates.password = password;
-
-  if (Object.keys(updates).length === 0) {
-    res.status(400).json({ error: "Nothing to update" });
-    return;
-  }
-
-  const { data, error } = await supabaseAdmin.auth.admin.updateUserById(
-    req.userId!,
-    updates
-  );
-
-  if (error) {
-    req.log.warn({ err: error }, "update user failed");
-    res.status(400).json({ error: error.message });
-    return;
-  }
-
-  res.json({
-    id: data.user.id,
-    email: data.user.email,
-    name: data.user.user_metadata?.["name"] ?? "",
-  });
+router.post("/auth/logout", async (_req, res): Promise<void> => {
+  res.json({ success: true });
 });
 
-router.get("/auth/users", requireAuth, async (_req, res) => {
-  const { data, error } = await supabaseAdmin.auth.admin.listUsers();
+router.get("/auth/me", requireAuth, async (req, res): Promise<void> => {
+  const userWithCounts = await getUserWithCounts(req.user!.id);
+  if (!userWithCounts) { res.status(404).json({ error: "User not found" }); return; }
+  res.json(userWithCounts);
+});
 
-  if (error) {
-    res.status(500).json({ error: error.message });
-    return;
-  }
+router.patch("/auth/profile", requireAuth, async (req, res): Promise<void> => {
+  const UpdateProfileBody = z.object({
+    bio: z.string().max(300).optional(),
+    photoUrl: z.string().optional(),
+  });
+  const parsed = UpdateProfileBody.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  const updates: Record<string, string | null> = {};
+  if (parsed.data.bio !== undefined) updates.bio = parsed.data.bio || null;
+  if (parsed.data.photoUrl !== undefined) updates.photoUrl = parsed.data.photoUrl || null;
+  await db.update(usersTable).set(updates as any).where(eq(usersTable.id, req.user!.id));
+  const userWithCounts = await getUserWithCounts(req.user!.id);
+  res.json(userWithCounts);
+});
 
-  res.json(
-    data.users.map((u) => ({
-      id: u.id,
-      email: u.email,
-      name: u.user_metadata?.["name"] ?? "",
-      createdAt: u.created_at,
-    }))
+router.post("/auth/upload-photo", requireAuth, avatarUpload.single("photo"), async (req, res): Promise<void> => {
+  if (!req.file) { res.status(400).json({ error: "No file uploaded" }); return; }
+  const photoUrl = `/api/uploads/${req.file.filename}`;
+  await db.update(usersTable).set({ photoUrl }).where(eq(usersTable.id, req.user!.id));
+  const userWithCounts = await getUserWithCounts(req.user!.id);
+  res.json({ photoUrl, user: userWithCounts });
+});
+
+router.post("/auth/verify-code", requireAuth, async (req, res): Promise<void> => {
+  const parsed = VerifyAccessCodeBody.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
+  const { code } = parsed.data;
+  const now = new Date();
+  const [accessCode] = await db.select().from(accessCodesTable).where(
+    and(
+      eq(accessCodesTable.code, code),
+      eq(accessCodesTable.active, true),
+      or(eq(accessCodesTable.expiredAt, null as any), gt(accessCodesTable.expiredAt, now))
+    )
   );
+  if (!accessCode) { res.status(400).json({ error: "Invalid or expired code" }); return; }
+  await db.update(usersTable).set({ verified: true }).where(eq(usersTable.id, req.user!.id));
+  const userWithCounts = await getUserWithCounts(req.user!.id);
+  res.json(userWithCounts);
 });
 
 export default router;
